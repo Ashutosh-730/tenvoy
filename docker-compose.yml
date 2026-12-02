@@ -1,0 +1,83 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tenvoy}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tenvoy}
+      POSTGRES_DB: ${POSTGRES_DB:-tenvoy}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tenvoy} -d ${POSTGRES_DB:-tenvoy}"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-guest}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping && rabbitmqadmin -u $${RABBITMQ_USER:-guest} -p $${RABBITMQ_PASS:-guest} list vhosts >/dev/null"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  controlplane:
+    build:
+      context: .
+      target: controlplane
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      HTTP_ADDR: ":8080"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-tenvoy}:${POSTGRES_PASSWORD:-tenvoy}@postgres:5432/${POSTGRES_DB:-tenvoy}?sslmode=disable"
+      AMQP_URL: "amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASS:-guest}@rabbitmq:5672/"
+      OUTBOUND_QUEUE: "tasks.outbound"
+      INBOUND_QUEUE: "tasks.inbound"
+      INBOUND_DLQ: "tasks.inbound.dlq"
+      RELAY_POLL_INTERVAL: "100ms"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      target: worker
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      controlplane:
+        condition: service_healthy
+    environment:
+      AMQP_URL: "amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASS:-guest}@rabbitmq:5672/"
+      OUTBOUND_QUEUE: "tasks.outbound"
+      INBOUND_QUEUE: "tasks.inbound"
+      WORKER_FAIL_RATE: "${WORKER_FAIL_RATE:-0.0}"
+      WORKER_MIN_DELAY_MS: "${WORKER_MIN_DELAY_MS:-300}"
+      WORKER_MAX_DELAY_MS: "${WORKER_MAX_DELAY_MS:-800}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    command:
+      - "--fail-rate=${WORKER_FAIL_RATE:-0.0}"
+      - "--min-delay-ms=${WORKER_MIN_DELAY_MS:-300}"
+      - "--max-delay-ms=${WORKER_MAX_DELAY_MS:-800}"
+    restart: unless-stopped
+
+volumes:
+  pgdata:

@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tenvoy — Architecture &amp; Network Flow</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2rem 1.25rem 4rem;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.9rem;
+    }
+    .subtitle {
+      margin: 0 0 2rem;
+      color: var(--muted);
+    }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      margin-bottom: 1.75rem;
+    }
+    h2 {
+      margin: 0 0 0.5rem;
+      font-size: 1.25rem;
+      color: var(--accent);
+    }
+    h3 {
+      margin: 1.25rem 0 0.5rem;
+      font-size: 1.05rem;
+    }
+    p {
+      margin: 0 0 1rem;
+      color: var(--muted);
+    }
+    .diagram {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem;
+      overflow-x: auto;
+      text-align: center;
+    }
+    pre.mermaid {
+      margin: 0;
+      font-family: inherit;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 1.25rem;
+      font-size: 0.92rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.6rem 0.75rem;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--text);
+      font-weight: 600;
+    }
+    td {
+      color: var(--muted);
+    }
+    code {
+      color: #e2e8f0;
+      background: #0b1220;
+      padding: 0.12rem 0.35rem;
+      border-radius: 4px;
+      font-size: 0.88em;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      gap: 1.25rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Tenvoy — Architecture &amp; Network Flow</h1>
+    <p class="subtitle">Control Plane (Go + Gin) &bull; Worker Simulator &bull; PostgreSQL &bull; RabbitMQ</p>
+
+    <section>
+      <h2>1. Network Flow &amp; Container Topology</h2>
+      <p>
+        All runtime services communicate inside the Docker Compose bridge network (<code>tenvoy_default</code>)
+        with explicit host port bindings for the HTTP API, PostgreSQL, AMQP, and RabbitMQ Management.
+      </p>
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+    Client["External Client - curl or tests"] -->|"HTTP 8080"| API["controlplane - Gin HTTP API :8080"]
+    Admin["Operator or Script"] -.->|"HTTP 15672"| MQMgmt["rabbitmq - Management UI :15672"]
+
+    subgraph DockerNet["Docker Network: tenvoy_default"]
+        subgraph CP["Container: controlplane"]
+            API
+            Relay["Outbox Relay"]
+            Consumer["Inbound Progress Consumer"]
+        end
+
+        DB[("Container: postgres :5432")]
+
+        subgraph MQ["Container: rabbitmq :5672 AMQP"]
+            OutQ["Queue: tasks.outbound"]
+            InQ["Queue: tasks.inbound"]
+            DLQ["DLX: tasks.dlx to tasks.inbound.dlq"]
+        end
+
+        Worker["Container: worker simulator"]
+
+        API -->|"TCP 5432 ACID Tx: Tenant + Task + Outbox"| DB
+        Relay -->|"TCP 5432 Poll SKIP LOCKED"| DB
+        Relay -->|"AMQP 5672 Publish with Confirms"| OutQ
+
+        OutQ -->|"AMQP 5672 Consume TaskEvent"| Worker
+        Worker -->|"AMQP 5672 Publish ProgressEvent"| InQ
+
+        InQ -->|"AMQP 5672 Consume and Ack"| Consumer
+        InQ -.->|"Nack requeue=false on poison"| DLQ
+        Consumer -->|"TCP 5432 Idempotent Tx"| DB
+    end
+        </pre>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Component</th>
+            <th>Internal Address</th>
+            <th>Host Port</th>
+            <th>Protocol / Purpose</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>controlplane</code></td>
+            <td><code>controlplane:8080</code></td>
+            <td><code>8080</code></td>
+            <td>HTTP REST API (<code>/api/v1/*</code>, <code>/healthz</code>)</td>
+          </tr>
+          <tr>
+            <td><code>postgres</code></td>
+            <td><code>postgres:5432</code></td>
+            <td><code>5432</code></td>
+            <td>PostgreSQL 16 (<code>tenants</code>, <code>tasks</code>, <code>outbox_events</code>, <code>processed_events</code>)</td>
+          </tr>
+          <tr>
+            <td><code>rabbitmq</code> (AMQP)</td>
+            <td><code>rabbitmq:5672</code></td>
+            <td><code>5672</code></td>
+            <td>Durable queues (<code>tasks.outbound</code>, <code>tasks.inbound</code>, <code>tasks.inbound.dlq</code>)</td>
+          </tr>
+          <tr>
+            <td><code>rabbitmq</code> (UI)</td>
+            <td><code>rabbitmq:15672</code></td>
+            <td><code>15672</code></td>
+            <td>Management console &amp; <code>rabbitmqadmin</code> HTTP API</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>2. End-to-End Request &amp; Event Sequence</h2>
+      <p>
+        Tenant mutations commit atomically with an outbox record; the relay publishes only after commit, and the consumer handles worker progress idempotently.
+      </p>
+      <div class="diagram">
+        <pre class="mermaid">
+sequenceDiagram
+    autonumber
+    participant C as HTTP Client
+    participant API as Control Plane Gin
+    participant DB as PostgreSQL 5432
+    participant Relay as Outbox Relay
+    participant MQ as RabbitMQ 5672
+    participant W as Worker Simulator
+    participant Con as Inbound Consumer
+
+    C->>API: POST /api/v1/tenants with slug and name
+    API->>DB: BEGIN Tx - INSERT tenant v1, task accepted, outbox - COMMIT
+    API-->>C: 201 Created with tenant and task
+
+    Relay->>DB: SELECT unpublished outbox FOR UPDATE SKIP LOCKED
+    Relay->>MQ: Publish TaskEvent to tasks.outbound with confirm
+    Relay->>DB: UPDATE outbox_events SET published_at = NOW
+
+    MQ->>W: Deliver TaskEvent
+    W->>MQ: Publish ProgressEvent in_progress with event_id_1
+    MQ->>Con: Deliver event_id_1
+    Con->>DB: Tx - INSERT processed_events, Task accepted to in_progress
+
+    W->>MQ: Publish ProgressEvent done with event_id_2
+    MQ->>Con: Deliver event_id_2
+    Con->>DB: Tx - INSERT processed_events, Task to done, Tenant to active v2
+
+    Note over Con,DB: Duplicate event_id or late in_progress is a no-op, malformed payloads go to tasks.inbound.dlq
+        </pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: true, theme: "dark" });
+  </script>
+</body>
+</html>
