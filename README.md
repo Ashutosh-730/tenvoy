@@ -4,7 +4,7 @@ A Go + Gin control-plane service and worker simulator for asynchronous multi-ten
 
 ## Architecture Overview
 
-See [docs/architecture.md](docs/architecture.md) (or open [docs/architecture.html](docs/architecture.html) directly in a browser) for the network topology and end-to-end sequence diagrams.
+See [docs/architecture.md](docs/architecture.md) (or open [docs/architecture.html](docs/architecture.html) directly in a browser) for the standalone network topology and end-to-end sequence diagrams.
 
 ### 1. System & Network Flow
 
@@ -98,53 +98,71 @@ sequenceDiagram
 
 ## Quick Start (Cold Boot & Verification)
 
-Prerequisites: **Docker** (with Docker Compose v2) and **Go** (1.27+) + **Make**.
+Prerequisites: **Docker** (with Docker Compose v2), **Go** (1.27+), and **Make**.
 
 ```bash
-git clone <your-repo> && cd <your-repo>
-make up     # builds and boots Postgres, RabbitMQ, Control Plane (:8080), and Worker Simulator
-make test   # runs unit tests + live integration & concurrency suite against Postgres & RabbitMQ
+git clone https://github.com/Ashutosh-730/tenvoy.git && cd tenvoy
+make up        # builds and boots Postgres, RabbitMQ, Control Plane (:8080), and Worker Simulator
+make test      # runs unit tests + live integration & concurrency suite against Postgres & RabbitMQ
+make simulate  # runs different scenarios simulation -> output: simulation_report.log
 ```
 
-Additional commands:
-- `make check` — runs formatting (`gofmt`), static analysis & security checks (`golangci-lint` with `gosec`), vulnerability scanning (`govulncheck`), and `make test`.
-- `make simulate` — runs `./scripts/simulate.sh` end-to-end across all scenarios (lifecycle, errors, concurrency races, worker failures, duplicates, out-of-order, poison/DLQ, and restart persistence) and saves the full log to `simulation_report.log`.
-- `make vuln` — runs `govulncheck ./...`.
-- `make logs` — tails container logs.
-- `make down` — stops and removes containers and volumes.
+All Makefile targets:
+- `make up` — builds images and starts `postgres`, `rabbitmq`, `controlplane`, and `worker` (`--wait` blocks until healthchecks pass).
+- `make test` — runs `go test -race ./internal/...` plus live integration & concurrency tests (`tests/integration_test.go`, `tests/concurrency_test.go`) against an isolated `tenvoy_test` database and per-test queues.
+- `make check` — runs all quality gates: `fmt` (`gofmt`), `lint` (`golangci-lint` with `gosec`, `govet`, `errcheck`, `staticcheck`, `revive`), `vuln` (`govulncheck`), and `test`.
+- `make simulate` — runs [scripts/simulate.sh](scripts/simulate.sh) end-to-end across all scenarios (lifecycle, error contracts, concurrency races, worker failures, duplicates, out-of-order, poison/DLQ, and restart persistence) and writes the report to `simulation_report.log`.
+- `make fmt` / `make lint` / `make vuln` — run individual static/security checks.
+- `make ps` / `make logs` — inspect container status and tail logs.
+- `make down` — stops containers and removes volumes.
 
 ---
 
-## Design Decisions & Trade-Offs
+## Project Layout & Design Decisions
+
+```text
+cmd/
+  controlplane/    HTTP API, outbox relay, and inbound consumer entrypoint
+  worker/          Configurable provisioning worker simulator CLI
+internal/
+  domain/          Pure entities, slug/name validation, state machines, typed errors
+  store/           pgxpool setup, embedded migrations, ACID tenant/outbox/progress stores
+  broker/          amqp091-go topology (DLX/DLQ), publisher confirms, backoff consumer
+  relay/           Outbox polling loop publishing committed events to tasks.outbound
+  consumer/        Progress event decoder/validator delegating to idempotent store
+  api/             Gin router, request-id/logging/recovery middleware, handlers, error mapper
+  config/          Environment variable & worker CLI flag parsing
+migrations/        Embedded SQL schema (001_init.sql)
+tests/             Live integration & concurrency race tests (-tags=integration)
+scripts/           publish_event.sh (manual broker injection) & simulate.sh (E2E runner)
+docs/              architecture.md & architecture.html (browser-ready diagrams)
+```
 
 1. **Transactional Outbox (`outbox_events`) over direct broker publish**
    - Publishing directly inside an HTTP handler risks emitting events before commit or after a failed commit, or losing events if the broker is briefly unreachable after DB commit.
-   - Instead, each tenant mutation writes `tenants`, `tasks`, and `outbox_events` in a single ACID transaction. A background relay (`internal/relay`) polls unpublished rows (`FOR UPDATE SKIP LOCKED`) and marks each row published only after receiving a RabbitMQ publisher confirm.
+   - Each tenant mutation writes `tenants`, `tasks`, and `outbox_events` in a single ACID transaction. `OutboxRelay` polls unpublished rows (`FOR UPDATE SKIP LOCKED`) and commits `published_at` per message only after receiving a RabbitMQ publisher confirm.
    - *Trade-off*: Adds a small relay poll interval (`100ms` default) in exchange for crash-safe publish-after-commit guarantees.
 
 2. **Optimistic Locking & Concurrency Ordering**
    - `tenants.slug` has a database `UNIQUE` constraint covering all rows including `destroyed` tenants; concurrent `POST` requests with the same slug produce one `201 Created` and `tenant_already_exists` (`409`) for losers.
-   - `PATCH /api/v1/tenants/:id` locks the tenant row (`FOR UPDATE`) and validates `version` **before** checking `status == active`. If two concurrent `PATCH` requests race with `version: 1`, the winner bumps the tenant to `updating` (`v2`) and the loser reliably receives `tenant_version_conflict` (`409`) instead of `tenant_update_not_allowed`.
+   - `PATCH /api/v1/tenants/:id` locks the tenant row (`FOR UPDATE`) and checks `version` **before** `status == active`. When two concurrent `PATCH` requests race with `version: 1`, the winner moves the tenant to `updating` (`v2`) and the loser receives `tenant_version_conflict` (`409`) rather than `tenant_update_not_allowed`.
 
 3. **Idempotent, Order-Tolerant & Resilient Consumer**
-   - **Idempotency**: Inbound progress events carry a stable `event_id`. The consumer inserts `(event_id)` into `processed_events` (`ON CONFLICT DO NOTHING`) inside the same transaction as the state update; duplicates exit cleanly as no-ops.
+   - **Idempotency**: Inbound progress events carry a stable `event_id`. `ApplyProgressEvent` inserts `(event_id)` into `processed_events` (`ON CONFLICT DO NOTHING`) inside the same transaction as the state update; duplicates exit cleanly as no-ops.
    - **Order-tolerance**: `domain.TransitionTask` ignores stale updates (`in_progress` arriving after `done`/`failed`, or any update on a terminal task) and allows direct `accepted -> done/failed` if `in_progress` was delayed/reordered.
-   - **Resilience & Poison Handling**: Transient DB/broker failures trigger exponential backoff and requeue; malformed JSON, missing fields, invalid UUIDs, or unknown `task_id` values return `domain.ErrPoisonMessage` and are `Nack(requeue=false)`'d to the dead-letter queue (`tasks.inbound.dlq`).
+   - **Resilience & Poison Handling**: Transient DB/broker failures trigger exponential backoff and requeue (`Nack(requeue=true)`); malformed JSON, missing fields, invalid UUIDs, or unknown `task_id` values return `domain.ErrPoisonMessage` and are dead-lettered (`Nack(requeue=false)`) via `tasks.dlx` to `tasks.inbound.dlq`.
 
 4. **Layered Clean Architecture**
-   - `internal/domain`: Pure entities, state machines, slug/name validation, and typed errors (no DB/HTTP framework imports).
-   - `internal/store`: `pgxpool` persistence, embedded SQL migrations (`migrations/`), and transaction boundaries.
-   - `internal/broker`: `amqp091-go` topology, publisher confirms, reconnect loops, and DLQ routing.
-   - `internal/api`: Thin Gin HTTP layer mapping domain errors to consistent JSON responses.
+   - `internal/domain` has zero framework/DB dependencies, keeping state-machine tests fast and pure while isolating Gin, `pgx`, and `amqp091-go` at the edges.
 
 ---
 
-## HTTP API Reference
+## HTTP API & Messaging Contracts
 
-Base URL: `http://localhost:8080`
+Base URL: `http://localhost:8080` (default configuration in [.env.example](file:///home/soul/ashutosh/tenvoy/.env.example))
 
 ### Health
-- `GET /healthz` → `200 OK` (or `503 Service Unavailable` if Postgres/RabbitMQ is unreachable)
+- `GET /healthz` → `200 OK` (`503 Service Unavailable` if Postgres or RabbitMQ is unreachable)
 
 ### Tenants
 - `POST /api/v1/tenants` → `201 Created`
@@ -157,7 +175,7 @@ Base URL: `http://localhost:8080`
   Returns `{ "items": [...], "total": 1, "limit": 20, "offset": 0 }`.
 
 - `GET /api/v1/tenants/:id` → `200 OK`
-  Returns the tenant object.
+  Returns the `Tenant` object (`id`, `slug`, `name`, `status`, `version`, `created_at`, `updated_at` with millisecond UTC `Z` timestamps).
 
 - `PATCH /api/v1/tenants/:id` → `202 Accepted`
   ```json
@@ -169,8 +187,34 @@ Base URL: `http://localhost:8080`
   Allowed only when tenant status is `active` or `failed`. Returns `{ "tenant": { ... }, "task": { ... } }`.
 
 ### Tasks (Read-Only)
-- `GET /api/v1/tasks?tenant_id=<uuid>&status=done&type=deploy&limit=20&offset=0` → `200 OK`
+- `GET /api/v1/tasks?tenant_id=UUID&status=done&type=deploy&limit=20&offset=0` → `200 OK`
+  Returns `{ "items": [...], "total": 1, "limit": 20, "offset": 0 }`.
 - `GET /api/v1/tasks/:id` → `200 OK`
+  Returns the `Task` object (`id`, `type`, `tenant_id`, `status`, optional `error_message`, `created_at`, `updated_at`).
+
+### Broker Message Schemas
+
+- **Outbound (`tasks.outbound`)** — `domain.TaskEvent` (task `id` doubles as event `id`):
+  ```json
+  {
+    "id": "dad58742-acca-44ed-bdbd-8eba6c30f1be",
+    "type": "deploy",
+    "tenant_id": "85c6ee4f-78f9-4ff7-92f9-759a34293f89",
+    "status": "accepted",
+    "created_at": "2026-12-02T16:44:27.449Z"
+  }
+  ```
+
+- **Inbound (`tasks.inbound`)** — `domain.ProgressEvent` (`event_id` is the idempotency key):
+  ```json
+  {
+    "event_id": "11111111-1111-1111-1111-111111111111",
+    "task_id": "dad58742-acca-44ed-bdbd-8eba6c30f1be",
+    "status": "done",
+    "error": "",
+    "occurred_at": "2026-12-02T16:44:28.039Z"
+  }
+  ```
 
 ### Error Envelope & Codes
 
@@ -186,7 +230,7 @@ All errors return structured JSON:
 
 | Error Code | HTTP Status | Trigger |
 | --- | --- | --- |
-| `invalid_request` | `400` | Malformed JSON, invalid slug/name/UUID, missing `version` |
+| `invalid_request` | `400` | Malformed JSON, unknown fields, invalid slug/name/UUID, missing `version` |
 | `tenant_not_found` | `404` | Tenant ID does not exist |
 | `task_not_found` | `404` | Task ID does not exist |
 | `tenant_already_exists` | `409` | Duplicate `slug` (including `destroyed` tenants) |
@@ -198,7 +242,15 @@ All errors return structured JSON:
 
 ## Usage & Negative-Scenario Reproduction
 
-### 1. Happy Path (End-to-End Lifecycle)
+### 1. Automated Full-Scenario Simulation
+
+Run everything (lifecycle, error contracts, concurrent `POST`/`PATCH` races, `--fail-rate=1.0` failure/recovery, duplicates, out-of-order, poison DLQ, and restart persistence) and save the report to `simulation_report.log`:
+
+```bash
+make simulate
+```
+
+### 2. Happy Path (Manual API Walkthrough)
 
 ```bash
 # Create a tenant
@@ -224,12 +276,12 @@ sleep 1.5
 curl -s -X DELETE "http://localhost:8080/api/v1/tenants/$TENANT_ID" | jq
 ```
 
-### 2. Trigger Provisioning Failures via Worker Flags
+### 3. Trigger Provisioning Failures via Worker Flags
 
-Restart the worker with `--fail-rate=1` (via env var `WORKER_FAIL_RATE`):
+Restart the worker with `--fail-rate=1.0` (configured via `WORKER_FAIL_RATE`, `WORKER_MIN_DELAY_MS`, `WORKER_MAX_DELAY_MS` in `docker-compose.yml`):
 
 ```bash
-WORKER_FAIL_RATE=1.0 WORKER_MIN_DELAY_MS=100 WORKER_MAX_DELAY_MS=200 docker compose up -d worker
+WORKER_FAIL_RATE=1.0 WORKER_MIN_DELAY_MS=100 WORKER_MAX_DELAY_MS=200 docker compose up -d --wait worker
 
 # Create a tenant -> worker fails deploy -> tenant moves to "failed"
 curl -s -X POST http://localhost:8080/api/v1/tenants \
@@ -237,12 +289,12 @@ curl -s -X POST http://localhost:8080/api/v1/tenants \
   -d '{"slug":"fail-demo","name":"Fail Demo"}' | jq
 
 # Restore normal worker behavior
-WORKER_FAIL_RATE=0.0 docker compose up -d worker
+WORKER_FAIL_RATE=0.0 docker compose up -d --wait worker
 ```
 
-### 3. Inject Duplicate, Out-of-Order, Failure, and Poison Messages
+### 4. Inject Duplicate, Out-of-Order, Failure, and Poison Messages
 
-Use `./scripts/publish_event.sh` (which publishes via RabbitMQ's `rabbitmqadmin` inside the running `rabbitmq` container; when `TASK_ID` is omitted it automatically targets the latest task from `GET /api/v1/tasks` or creates a demo tenant):
+Use `./scripts/publish_event.sh` (publishes via `rabbitmqadmin` inside the running `rabbitmq` container; when `TASK_ID` is omitted it automatically targets the latest task from `GET /api/v1/tasks` or creates a demo tenant):
 
 ```bash
 # Duplicate delivery (publishes the same event_id twice -> second is an idempotent no-op)
